@@ -13,7 +13,8 @@ What it does
   3. Finds every class mediator (<class name="...">), locates its Java source in the
      folder (or the .class inside a .jar, using `javap` if a JDK is installed) and
      produces a high-level summary of what the code does.
-  4. Writes a Markdown report (and optionally JSON).
+  4. Writes a technical Markdown report, a human-readable summary (business-level
+     steps per flow, with class mediators explained inline) and optionally JSON.
 
 Requirements: Python 3.8+, standard library only. No internet needed.
 
@@ -200,16 +201,19 @@ def load_xml(idx, path):
         elems = [root]
     else:
         return
+    project = find_project_root(path, idx.root)
     found = False
     for e in elems:
         kind = local(e.tag)
         if kind not in TOP_LEVEL_KINDS:
             continue
         name = e.get("name") or e.get("key") or os.path.splitext(os.path.basename(path))[0]
-        idx.add(Artifact(kind, name, path, e))
+        art = Artifact(kind, name, path, e)
+        art.project = project
+        idx.add(art)
         found = True
     if found:
-        idx.project_roots.add(find_project_root(path, idx.root))
+        idx.project_roots.add(project)
 
 
 # ----------------------------------------------------------------------------
@@ -258,7 +262,6 @@ class FlowRenderer:
         self.idx = idx
         self.expand = expand
         self.max_depth = max_depth
-        self.class_usages = defaultdict(list)   # fqcn -> [(artifact, {prop: value})]
         self.unresolved = set()                 # (kind, name, from)
         self._current = None
 
@@ -425,8 +428,10 @@ class FlowRenderer:
             s = f"**{t}**"
             if m.get("expression"):
                 s += f" over `{m.get('expression')}`"
-            if m.get("sequential") or m.get("continueParent"):
+            if t == "iterate":
                 s += f" (sequential={m.get('sequential', 'false')}, continueParent={m.get('continueParent', 'false')})"
+            elif t == "clone":
+                s += f" (continueParent={m.get('continueParent', 'false')})"
             out.append(L(depth, s + note))
             if t == "foreach":
                 out += self.render_named_or_inline("each item", m, "sequence", "sequence", depth + 1, stack)
@@ -457,7 +462,6 @@ class FlowRenderer:
             name = m.get("name")
             props = {p.get("name"): (p.get("value") if p.get("value") is not None else f"expr:{p.get('expression')}")
                      for p in children(m) if local(p.tag) == "property"}
-            self.class_usages[name].append((str(self._current), props))
             out.append(L(depth, f"**class mediator** `{name}`" + (f" props {props}" if props else "") + " ⇒ see Class Mediators section" + note))
         elif t == "script":
             if m.get("key"):
@@ -486,7 +490,10 @@ class FlowRenderer:
                     out.append(L(depth + 1, f"{lbl}:"))
                     out += self.render_body(child(m, attr), depth + 2, stack)
         elif t == "cache":
-            out.append(L(depth, f"**cache** (timeout {m.get('timeout', '?')}s, collector={m.get('collector', 'false')})" + note))
+            if m.get("collector") == "true":
+                out.append(L(depth, "**cache** (collector – stores the response in cache)" + note))
+                return out
+            out.append(L(depth, f"**cache** lookup (timeout {m.get('timeout', '?')}s)" + note))
             hit = child(m, "onCacheHit")
             if m.get("onCacheHit") or hit is not None:
                 out += self.render_named_or_inline("on cache hit", m, "onCacheHit", "onCacheHit", depth + 1, stack) if m.get("onCacheHit") \
@@ -546,7 +553,7 @@ class FlowRenderer:
         if art.kind == "api":
             for r in [c for c in children(e) if local(c.tag) == "resource"]:
                 path = r.get("uri-template") or r.get("url-mapping") or "/"
-                out.append(f"\n#### `{r.get('methods', 'ANY')} {e.get('context', '')}{'' if path == '/' and r.get('uri-template') is None else path}`\n")
+                out.append(f"\n#### `{r.get('methods', 'ANY')} {e.get('context', '')}{'' if path == '/' else path}`\n")
                 for lbl in ("inSequence", "outSequence", "faultSequence"):
                     out += self.render_flow_part(lbl, r, lbl, 0, stack)
         elif art.kind == "proxy":
@@ -765,7 +772,7 @@ def is_mediator(jc, by_simple, seen=None):
 
 # capability detection: (label, regex)
 CAPABILITIES = [
-    ("Reads message context properties", r"\.getProperty\s*\("),
+    ("Reads message context properties", r"(?<!System)\.getProperty\s*\("),
     ("Sets message context properties", r"\.setProperty\s*\("),
     ("Uses MI variables (getVariable/setVariable)", r"\.(?:get|set)Variable\s*\("),
     ("Reads/modifies HTTP transport headers", r"TRANSPORT_HEADERS"),
@@ -796,13 +803,14 @@ OUTLINE_LINE = re.compile(
     r".*\b(?:setProperty|getProperty|setVariable|getVariable|setEnvelope|setJsonPayload|getNewJsonPayload|handleException|executeQuery|executeUpdate|execute|openConnection|log\.\w+)\s*\()")
 
 
-def outline(body, max_lines=45):
+def outline(body, own_methods=(), max_lines=45):
     lines = []
     base = None
+    own_rx = re.compile(r"(?<![\w.])(?:" + "|".join(map(re.escape, own_methods)) + r")\s*\(") if own_methods else None
     for raw in body.splitlines():
         if not raw.strip() or raw.strip() in ("{", "}"):
             continue
-        if OUTLINE_LINE.match(raw):
+        if OUTLINE_LINE.match(raw) or (own_rx and own_rx.search(raw)):
             indent = len(raw) - len(raw.lstrip())
             base = indent if base is None else min(base, indent)
             lines.append((indent, short(raw.strip(), 120)))
@@ -812,6 +820,34 @@ def outline(body, max_lines=45):
     if len(res) > max_lines:
         res = res[:max_lines] + [f"... ({len(res) - max_lines} more lines)"]
     return res
+
+
+NON_MESSAGE_CALLS = {
+    "getProperty", "setProperty", "getVariable", "setVariable", "get", "has", "put", "remove", "equals",
+    "equalsIgnoreCase", "startsWith", "endsWith", "contains", "split", "matches", "getAsJsonObject",
+    "getAsJsonArray", "getInstance", "compile", "addProperty", "getString", "getInt", "getLong", "getBigDecimal",
+    "prepareStatement", "replace", "replaceAll", "format", "info", "debug", "warn", "error", "trace", "fatal",
+    "getOrDefault", "containsKey", "indexOf", "append", "valueOf", "parseString", "lookup", "getHeader",
+    "setHeader", "getParameter", "getEntry", "getSequence", "getEndpoint", "forName", "getenv",
+}
+
+
+def business_messages(text):
+    """String literals passed to non-trivial calls (reject(..), errors.add(..), throw new X(..), handleException(..))
+    - these are usually the business rules / failure reasons written by the developer."""
+    msgs = []
+    for fn, lit, plus in re.findall(r'(\w+)\s*\((?:[^();"]|\([^()"]*\))*?"((?:\\.|[^"\\])*)"\s*(\+)?', text):
+        if fn in NON_MESSAGE_CALLS:
+            continue
+        s = lit.strip()
+        if " " not in s or not re.search(r"[A-Za-z]{3}", s) or re.match(r"(?i)(select|insert|update|delete|merge|call|https?:)\b", s):
+            continue
+        s = s.rstrip(" :")
+        if plus:
+            s += " …"
+        if s not in msgs:
+            msgs.append(s)
+    return msgs[:15]
 
 
 def literal_names(pattern, text):
@@ -857,7 +893,7 @@ def analyze_java(jc, java_by_simple, usage_props):
 
     res["has_mediate"] = bool(mediate)
     res["call_chain"] = chain
-    res["reads_properties"] = literal_names(r"getProperty\s*\(\s*\"([^\"]+)\"", flow_text or whole)
+    res["reads_properties"] = literal_names(r"(?<!System\.)getProperty\s*\(\s*\"([^\"]+)\"", flow_text or whole)
     res["writes_properties"] = literal_names(r"setProperty\s*\(\s*\"([^\"]+)\"", flow_text or whole)
     res["reads_variables"] = literal_names(r"getVariable\s*\(\s*\"([^\"]+)\"", flow_text or whole)
     res["writes_variables"] = literal_names(r"setVariable\s*\(\s*\"([^\"]+)\"", flow_text or whole)
@@ -869,7 +905,9 @@ def analyze_java(jc, java_by_simple, usage_props):
     res["sql"] = [short(x, 120) for x in re.findall(r"\"\s*((?:SELECT|INSERT|UPDATE|DELETE|MERGE|CALL)\b[^\"]*)\"", whole, re.I)][:10]
     res["returns_false"] = bool(re.search(r"return\s+false\s*;", body))
     res["throws"] = literal_names(r"throw\s+new\s+(\w+)", whole)
-    res["outline"] = outline(body)
+    res["messages"] = business_messages(flow_text)
+    res["stop_conditions"] = [short(c, 110) for c in re.findall(r"if\s*\((.+?)\)\s*\{?\s*return\s+false\s*;", body, re.S)]
+    res["outline"] = outline(body, [n for n in jc.methods if n != "mediate" and not n.startswith(("set", "get")) and n != jc.name])
 
     # helper classes from the same codebase used by this mediator
     helpers = []
@@ -881,7 +919,8 @@ def analyze_java(jc, java_by_simple, usage_props):
                 if h.package == jc.package or h.fqcn in jc.imports or any(i.endswith(".*") and h.package == i[:-2] for i in jc.imports):
                     caps = [label for label, rx in CAPABILITIES if re.search(rx, h.src)]
                     helpers.append({"fqcn": h.fqcn, "file": h.path, "capabilities": caps,
-                                    "public_methods": sorted(n for n in h.methods if not n.startswith("_"))[:15]})
+                                    "urls": sorted(set(re.findall(r"\"((?:https?|jdbc|ftp|amqp)[^\"]+)\"", h.src))),
+                                    "public_methods": sorted(n for n in h.methods if n != h.name)[:15]})
     res["helpers"] = helpers
     res["summary"] = summarize(res)
     return res
@@ -946,13 +985,16 @@ def analyze_from_jar(fqcn, jars):
         strings = sorted(set(re.findall(r"// String (.+)", outp)))
         invoked = sorted(set(re.findall(r"// (?:Interface)?Method ([\w/$]+\.\w+)", outp)))
         methods = re.findall(r"^\s+(?:public|private|protected)[^(]*\s(\w+)\(", outp, re.M)
+        mm = re.search(r"boolean mediate\(.*?\n\s*Code:\n(.*?)(?:\n\s*\n|\n\s+(?:public|private|protected) )", outp, re.S)
+        res["returns_false"] = bool(mm and re.search(r"iconst_0\s*\n\s*\d+: ireturn", mm.group(1)))
         text = outp.replace("/", ".")
         caps = [label for label, rx in CAPABILITIES if re.search(rx, text)]
         res.update({"methods": sorted(set(methods)), "string_constants": strings[:40],
                     "invoked": [i.replace("/", ".") for i in invoked if not i.startswith("java/lang/StringBuilder")][:60],
                     "capabilities": caps})
         res["summary"] = (f"Analysed bytecode from `{os.path.basename(jar)}` (no source). Methods: {', '.join(sorted(set(methods)))}. "
-                          + ("Main activities: " + "; ".join(c.lower() for c in caps) + "." if caps else ""))
+                          + ("Main activities: " + "; ".join(c.lower() for c in caps) + ". " if caps else "")
+                          + ("`mediate()` can return `false`, which **stops the mediation flow**." if res["returns_false"] else ""))
         return res
     return None
 
@@ -1034,7 +1076,14 @@ def build_report(idx, expand=True):
     # 6. class mediators
     md.append("## 6. Class mediators\n")
     java_classes, java_by_simple = build_java_index(idx)
-    used = dict(renderer.class_usages)
+    # direct usages: the artifact whose own XML contains the <class> element
+    used = defaultdict(list)
+    for art in idx.artifacts:
+        for el in art.elem.iter():
+            if isinstance(el.tag, str) and local(el.tag) == "class" and el.get("name"):
+                props = {p.get("name"): (p.get("value") if p.get("value") is not None else f"expr:{p.get('expression')}")
+                         for p in children(el) if local(p.tag) == "property"}
+                used[el.get("name")].append((f"{art.kind}:{art.name}", props))
     # include mediator classes in source that are never referenced from XML
     for fq, jc in java_classes.items():
         if fq not in used and is_mediator(jc, java_by_simple):
@@ -1044,15 +1093,13 @@ def build_report(idx, expand=True):
     for fqcn in sorted(used):
         usages = used[fqcn]
         md.append(f"### `{fqcn}`\n")
+        all_props = {}
         if usages:
-            md.append("Used in: " + ", ".join(sorted({f"`{u[0]}`" for u in usages})) + "  ")
-            all_props = {}
-            for _, p in usages:
+            md.append("Used in:")
+            for where, p in usages:
                 all_props.update(p)
-            if all_props:
-                md.append("Configured with: " + ", ".join(f"`{k}`=`{short(v, 50)}`" for k, v in all_props.items()) + "\n")
-            else:
-                md.append("")
+                md.append(f"- `{where}`" + (" with " + ", ".join(f"`{k}`=`{short(v, 50)}`" for k, v in p.items()) if p else " (no properties)"))
+            md.append("")
         else:
             md.append("⚠ **Not referenced from any Synapse XML** in this folder (dead code, or used by another project).\n")
             all_props = {}
@@ -1126,11 +1173,845 @@ def build_report(idx, expand=True):
     return "\n".join(md) + "\n", data
 
 
+# ----------------------------------------------------------------------------
+# Human-readable summary (rule based - no LLM)
+#   Turns the mediation tree into numbered business steps, hides technical noise,
+#   merges "build payload + call" into one step, explains conditions and inlines
+#   what each class mediator does (purpose, checks, outputs).
+# ----------------------------------------------------------------------------
+
+_SUFFIX_RX = re.compile(r"(?:InboundEndpoint|Sequence|Seq|Endpoint|EP|Ep|Template|Tmpl|Proxy|API|Api|Mediator|Inbound|Task)$")
+TECHNICAL_PROPS = {"messageType", "ContentType", "FORCE_SC_ACCEPTED", "OUT_ONLY", "NO_ENTITY_BODY", "REST_URL_POSTFIX",
+                   "FORCE_ERROR_ON_SOAP_FAULT", "DISABLE_CHUNKING", "PRESERVE_WS_ADDRESSING", "TRANSPORT_HEADERS",
+                   "FORCE_HTTP_1.0", "POST_TO_URI", "HTTP_METHOD", "RESPONSE", "ClientApiNonBlocking", "preserveProcessedHeaders"}
+
+
+def humanize(name):
+    """OrderValidationMediator -> 'Order validation', CommonFaultSeq -> 'Common fault'."""
+    if not name:
+        return "?"
+    base = name.split(".")[-1]
+    stripped = _SUFFIX_RX.sub("", base) or base
+    s = re.sub(r"([a-z0-9])([A-Z])", r"\1 \2", stripped)
+    s = re.sub(r"([A-Z]+)([A-Z][a-z])", r"\1 \2", s)
+    words = re.sub(r"[_\-.]+", " ", s).split()
+    out = [w if (w.isupper() and len(w) > 1) else w.lower() for w in words]
+    if out:
+        out[0] = out[0][0].upper() + out[0][1:]
+    return " ".join(out) or base
+
+
+def human_expr(x):
+    if not x:
+        return "?"
+    x = x.strip()
+    m = re.fullmatch(r"json-eval\(\$\.?(.*)\)", x)
+    if m:
+        return f"request field `{m.group(1)}`" if m.group(1) else "the whole JSON payload"
+    y = re.sub(r"get-property\(\s*'(?:[^']*'\s*,\s*')?([^']+)'\s*\)", r"\1", x)
+    y = re.sub(r"\$ctx:([\w.]+)", r"\1", y)
+    y = y.replace("$axis2:HTTP_SC", "HTTP status")
+    y = re.sub(r"\$axis2:([\w.]+)", r"\1", y)
+    y = re.sub(r"\$trp:([\w-]+)", r"header \1", y)
+    y = re.sub(r"\$url:([\w-]+)", r"query param \1", y)
+    y = re.sub(r"\$func:(\w+)", r"param \1", y)
+    y = re.sub(r"json-eval\(\$\.?([^)]*)\)", r"payload.\1", y)
+    return f"`{y}`"
+
+
+def ctx_names(expr):
+    if not expr:
+        return []
+    return re.findall(r"\$ctx:([\w.]+)", expr) + re.findall(r"get-property\(\s*'(?:[^']*'\s*,\s*')?([^']+)'\s*\)", expr)
+
+
+def human_regex(rx):
+    if re.fullmatch(r"\d\\d\\d", rx):
+        return f"is {rx[0]}xx"
+    if rx in ("true", "false"):
+        return f"is {rx}"
+    if re.fullmatch(r"[\w.-]+(\|[\w.-]+)+", rx):
+        return "is " + " or ".join(f"`{v}`" for v in rx.split("|"))
+    if re.fullmatch(r"[\w.-]+", rx):
+        return f"is `{rx}`"
+    return f"matches `{rx}`"
+
+
+def url_host(u):
+    m = re.match(r"^\w+://([^/]+)", u or "")
+    return m.group(1) if m else (u or "")
+
+
+def cron_text(c):
+    p = (c or "").split()
+    if len(p) >= 6 and p[3:6] in (["*", "*", "?"], ["?", "*", "*"]) and p[1].isdigit() and p[2].isdigit():
+        return f"daily at {int(p[2]):02d}:{int(p[1]):02d}"
+    return f"cron `{c}`"
+
+
+def S(text, kids=None, head=None):
+    return {"t": text, "c": kids or [], "h": head}
+
+
+def plain(text):
+    """Strip markdown bold/italic markers but keep identifiers like AUTH_STATUS intact."""
+    t = text.replace("**", "")
+    return re.sub(r"(?<![\w`])_|_(?![\w`])", "", t)
+
+
+def headline(step):
+    if step.get("h"):
+        return step["h"]
+    t = plain(step["t"]).split(" (shared step")[0]
+    t = re.split(r":\s|\s\(", t, maxsplit=1)[0].rstrip(":")
+    return short(t, 70)
+
+
+def gist_of(steps, n=200):
+    return short("; ".join(headline(s) for s in steps), n)
+
+
+def payload_summary(m):
+    fmt = child(m, "format")
+    if fmt is None:
+        return "a new message"
+    if fmt.get("key"):
+        return f"a message from template `{fmt.get('key')}`"
+    mt = m.get("media-type", "xml")
+    if children(fmt):
+        return f"an XML `<{local(children(fmt)[0].tag)}>` message"
+    text = fmt.text or ""
+    if mt == "json" or text.strip().startswith(("{", "[")):
+        parts = []
+        for k, const in re.findall(r'"(\w+)"\s*:\s*("[^"$]*"(?=\s*[,}]))?', text):
+            parts.append(f"{k}={const}" if const else k)
+        return "JSON {" + ", ".join(dict.fromkeys(parts)) + "}" if parts else "a JSON message"
+    return f"a {mt} message"
+
+
+def collect_mediators(idx):
+    """fqcn -> analysis dict (java source, jar bytecode or missing), plus direct usages."""
+    java_classes, java_by_simple = build_java_index(idx)
+    usages = defaultdict(list)
+    for art in idx.artifacts:
+        for el in art.elem.iter():
+            if isinstance(el.tag, str) and local(el.tag) == "class" and el.get("name"):
+                props = {p.get("name"): (p.get("value") if p.get("value") is not None else f"expr:{p.get('expression')}")
+                         for p in children(el) if local(p.tag) == "property"}
+                usages[el.get("name")].append((art, props))
+    names = set(usages) | {fq for fq, jc in java_classes.items() if is_mediator(jc, java_by_simple)}
+    info = {}
+    for fq in names:
+        jc = java_classes.get(fq)
+        if jc is None:
+            cand = java_by_simple.get(fq.split(".")[-1], [])
+            jc = cand[0] if len(cand) == 1 else None
+        allprops = set()
+        for _, p in usages.get(fq, []):
+            allprops |= set(p)
+        if jc is not None:
+            r = analyze_java(jc, java_by_simple, allprops)
+            r["kind"] = "java"
+        else:
+            r = analyze_from_jar(fq, idx.jars) or {"fqcn": fq}
+            r["kind"] = "jar" if r.get("from_jar") else "missing"
+        r["usages"] = usages.get(fq, [])
+        r["purpose"] = mediator_purpose(r)
+        info[fq] = r
+    return info
+
+
+def mediator_purpose(r):
+    caps = set(r.get("capabilities", []))
+    phrases = []
+    if r.get("kind") == "missing":
+        return "source code not available in this folder"
+    if r.get("headers"):
+        phrases.append("reads HTTP header " + ", ".join(f"`{h}`" for h in r["headers"]))
+    if caps & {"Reads the JSON payload", "Reads the message payload (SOAP/XML)"}:
+        phrases.append("reads the message payload")
+    if "Uses cryptography / signing / encoding" in caps:
+        phrases.append("does cryptographic checks/encoding")
+    if "Accesses a database (JDBC)" in caps:
+        tables = sorted(set(re.findall(r"(?i)\b(?:FROM|INTO|UPDATE|JOIN)\s+(\w+)", " ".join(r.get("sql", [])))))
+        phrases.append("queries the database" + (f" ({', '.join(tables)})" if tables else ""))
+    if "Makes outbound HTTP calls" in caps:
+        hosts = sorted({url_host(u) for u in r.get("urls", []) + r.get("string_constants", []) if u.startswith("http")})
+        phrases.append("calls an external HTTP service" + (f" ({', '.join(hosts)})" if hosts else ""))
+    if "Reads/writes files" in caps:
+        phrases.append("reads/writes local files")
+    if "Talks to messaging systems" in caps:
+        phrases.append("talks to a message broker")
+    if "Reads registry / local entries" in caps:
+        phrases.append("reads registry resources")
+    if "Replaces/modifies the payload" in caps:
+        phrases.append("rewrites the message payload")
+    if "Keeps static/shared state or cache" in caps:
+        phrases.append("keeps an in-memory cache")
+    if "Reads system properties / env vars" in caps:
+        phrases.append("reads JVM system properties / environment")
+    for h in r.get("helpers", []):
+        hc = set(h["capabilities"]) - caps
+        hp = []
+        if "Makes outbound HTTP calls" in hc:
+            hosts = sorted({url_host(u) for u in h.get("urls", []) if u.startswith("http")})
+            hp.append("calls an external HTTP service" + (f" ({', '.join(hosts)})" if hosts else ""))
+        if "Accesses a database (JDBC)" in hc:
+            hp.append("accesses the database")
+        if "Reads/writes files" in hc or "Uses cryptography / signing / encoding" in hc:
+            hp.append("loads keys/files")
+        if hp:
+            phrases.append(" and ".join(hp) + f" (via `{h['fqcn'].split('.')[-1]}`)")
+    if r.get("writes_properties"):
+        phrases.append("outputs " + ", ".join(f"`{p}`" for p in r["writes_properties"] if p != "TRANSPORT_HEADERS"))
+    elif r.get("kind") == "jar":
+        consts = [c for c in r.get("string_constants", []) if re.fullmatch(r"[A-Z][A-Z0-9_]{2,}", c)]
+        if consts:
+            phrases.append("works with properties " + ", ".join(f"`{c}`" for c in consts))
+    if not phrases:
+        return "custom logic (no external calls detected)"
+    text = "; ".join(phrases)
+    return text[0].upper() + text[1:]
+
+
+def count_refs(idx):
+    counts = defaultdict(int)
+    for art in idx.artifacts:
+        for el in art.elem.iter():
+            if not isinstance(el.tag, str):
+                continue
+            t = local(el.tag)
+            if t == "sequence" and el.get("key"):
+                counts[("sequence", el.get("key"))] += 1
+            if t == "call-template" and el.get("target"):
+                counts[("template", el.get("target"))] += 1
+            for a in ("inSequence", "outSequence", "faultSequence", "onError", "receive", "onAccept", "onReject"):
+                if el.get(a) and not (el is art.elem and a == "sequence"):
+                    counts[("sequence", el.get(a))] += 1
+            if el.get("sequence") and t in ("then", "else", "target", "onComplete", "foreach", "inboundEndpoint"):
+                counts[("sequence", el.get("sequence"))] += 1
+            if t == "parameter" and el.get("name", "").endswith(("reply.sequence", "fault.sequence")):
+                counts[("sequence", (el.text or "").strip())] += 1
+            if t == "property" and el.get("name") == "sequenceName":
+                counts[("sequence", el.get("value"))] += 1
+    return counts
+
+
+class Narrator:
+    def __init__(self, idx, mediators):
+        self.idx = idx
+        self.med = mediators
+        counts = count_refs(idx)
+        self.shared = {k for k, n in counts.items() if n >= 2}
+        self.systems = defaultdict(lambda: {"addr": set(), "users": set()})   # system -> addresses, users
+        self.current = ""
+        self._gists = {}
+        self.processors_by_store = defaultdict(list)
+        for p in idx.by_kind.get("messageProcessor", {}).values():
+            self.processors_by_store[p.elem.get("messageStore")].append(p)
+        # who produces which property (for explaining conditions)
+        self.producers = defaultdict(set)
+        for fq, r in mediators.items():
+            for p in r.get("writes_properties", []):
+                self.producers[p].add(humanize(fq))
+        for art in idx.artifacts:
+            for el in art.elem.iter():
+                if not isinstance(el.tag, str):
+                    continue
+                if local(el.tag) == "script":
+                    for p in re.findall(r"setProperty\(\s*[\"']([^\"']+)", el.text or ""):
+                        self.producers[p].add("inline script")
+                if local(el.tag) == "result" and el.get("name"):
+                    self.producers[el.get("name")].add("database lookup")
+
+    # -- helpers -----------------------------------------------------------
+    def note_system(self, name, address):
+        self.systems[name]["addr"].add(address)
+        self.systems[name]["users"].add(self.current)
+
+    def producer_note(self, expr):
+        prods = sorted({p for n in ctx_names(expr) for p in self.producers.get(n, ())})
+        return f" _(set by {', '.join(prods)})_" if prods else ""
+
+    def ep_detail(self, e, depth=0):
+        if e is None:
+            return "?"
+        if e.get("key"):
+            art = self.idx.get("endpoint", e.get("key"))
+            return self.ep_detail(art.elem, depth + 1) if art is not None and depth < 3 else f"`{e.get('key')}`"
+        for c in children(e):
+            t = local(c.tag)
+            if t == "http":
+                return f"{(c.get('method') or '').upper()} `{c.get('uri-template')}`".strip()
+            if t == "address":
+                return f"`{c.get('uri')}`" + (" (SOAP)" if (c.get("format") or "").startswith("soap") else "")
+            if t == "wsdl":
+                return f"WSDL `{c.get('uri')}`"
+            if t in ("loadbalance", "failover", "recipientlist"):
+                members = [self.ep_detail(x, depth + 1) for x in children(c) if local(x.tag) == "endpoint"]
+                label = {"loadbalance": "load-balanced across", "failover": "with failover between",
+                         "recipientlist": "sent to all of"}[t]
+                return f"{label} " + " / ".join(members)
+        return "inline endpoint"
+
+    def human_endpoint(self, ep):
+        key = ep.get("key")
+        detail = self.ep_detail(ep)
+        for u in re.findall(r"`([^`]+)`", detail):
+            host = url_host(u)
+            if not host or host.startswith("{"):
+                self.note_system(humanize(key) + " service" if key else "Dynamic URL", f"`{u}` (decided at runtime)")
+            else:
+                self.note_system(humanize(key) + " service" if key else host, host)
+        if key:
+            return f"**{humanize(key)}** service ({detail})"
+        return detail
+
+    def branch(self, holder, stack):
+        if holder is None:
+            return []
+        if holder.get("sequence"):
+            return self.ref("sequence", holder.get("sequence"), stack)
+        return self.narrate(holder, stack) or [S("_(nothing)_")]
+
+    def body_of(self, kind, name):
+        art = self.idx.get(kind, name)
+        if art is None:
+            return None, None
+        return art, (child(art.elem, "sequence") if kind == "template" else art.elem)
+
+    def gist(self, kind, name):
+        key = (kind, name)
+        if key not in self._gists:
+            self._gists[key] = "…"      # recursion guard
+            art, body = self.body_of(kind, name)
+            steps = self.narrate(body, ((kind, name),)) if body is not None else []
+            self._gists[key] = gist_of(steps) or "(empty)"
+        return self._gists[key]
+
+    def ref(self, kind, name, stack, params=""):
+        if not name:
+            return []
+        if is_dynamic(name):
+            return [S(f"Runs a {kind} chosen at runtime (`{name}`)")]
+        art, body = self.body_of(kind, name)
+        if art is None:
+            return [S(f"Runs `{name}` ⚠ _(not found in this project)_")]
+        if (kind, name) in stack:
+            return [S(f"Repeats **{humanize(name)}** (loop)")]
+        label = f"**{humanize(name)}**" + (f" ({params})" if params else "")
+        if (kind, name) in self.shared:
+            return [S(f"{label} _(shared step, see below)_: {self.gist(kind, name)}", head=humanize(name))]
+        sub = self.narrate(body, stack + ((kind, name),))
+        if kind == "sequence" and art.elem.get("onError"):
+            sub.append(S(f"If anything fails here → **{humanize(art.elem.get('onError'))}**"))
+        if len(sub) == 1 and not params:
+            return sub
+        return [S(label + ":", sub, head=humanize(name))]
+
+    def class_step(self, fq, props):
+        r = self.med.get(fq, {"kind": "missing", "fqcn": fq, "purpose": "source code not available"})
+        simple = fq.split(".")[-1]
+        tag = {"java": "custom Java", "jar": "custom Java, compiled JAR only", "missing": "custom Java, source not found"}[r["kind"]]
+        kids = []
+        if props:
+            kids.append(S("Configured with " + ", ".join(f"{k}=`{short(v, 40)}`" for k, v in props.items())))
+        if r.get("messages"):
+            kids.append(S("Checks / failure reasons in code: " + "; ".join(f"\"{m}\"" for m in r["messages"][:10])))
+        if r.get("stop_conditions"):
+            kids.append(S("**Stops the whole flow** (returns false) when " + "; or ".join(f"`{c}`" for c in r["stop_conditions"])))
+        elif r.get("returns_false"):
+            kids.append(S("**Can stop the whole flow** (returns false)"))
+        if "Raises Synapse errors (fault sequence)" in r.get("capabilities", []):
+            kids.append(S("On unexpected errors it jumps to the error handler"))
+        for u in r.get("urls", []):
+            self.note_system(url_host(u), f"called from Java `{simple}`")
+        for h in r.get("helpers", []):
+            for u in h.get("urls", []):
+                self.note_system(url_host(u), f"called from Java `{h['fqcn'].split('.')[-1]}`")
+        for c in r.get("string_constants", []):
+            if c.startswith("http"):
+                self.note_system(url_host(c), f"called from Java `{simple}` (JAR)")
+        return S(f"**{humanize(fq)}** _({tag} `{simple}`)_: {r['purpose']}", kids, head=humanize(fq))
+
+    # -- main narration ------------------------------------------------------
+    def narrate(self, body, stack):
+        steps = []
+        st = {"payload": None, "status": None, "captures": [], "headers": []}
+        if body is None:
+            return steps
+
+        def flush(headers=True):
+            if st["captures"]:
+                steps.append(S("Captures " + ", ".join(st["captures"])))
+                st["captures"] = []
+            if headers and st["headers"]:
+                steps.append(S("Sets HTTP header " + ", ".join(st["headers"])))
+                st["headers"] = []
+
+        def take_payload():
+            p, st["payload"] = st["payload"], None
+            return p
+
+        for m in children(body):
+            t = local(m.tag)
+            if t in ("log", "loopback", "description"):
+                continue
+            if t in ("property", "variable"):
+                name = m.get("name")
+                if m.get("action") == "remove" or name in TECHNICAL_PROPS:
+                    continue
+                if name == "HTTP_SC":
+                    st["status"] = m.get("value") or human_expr(m.get("expression"))
+                elif m.get("expression"):
+                    st["captures"].append(f"`{name}` ← {human_expr(m.get('expression'))}")
+                continue
+            if t == "propertyGroup":
+                steps += self.narrate(m, stack)
+                continue
+            if t == "header":
+                if m.get("action") != "remove":
+                    st["headers"].append(f"`{m.get('name')}`")
+                continue
+            if t == "enrich":
+                flush()
+                src, tgt = child(m, "source"), child(m, "target")
+                stype = src.get("type", "custom") if src is not None else ""
+                ttype = tgt.get("type", "custom") if tgt is not None else ""
+                if stype == "body" and ttype == "property":
+                    steps.append(S(f"Saves the current message as `{tgt.get('property')}`"))
+                elif stype == "property" and ttype == "body":
+                    steps.append(S(f"Restores the message saved in `{src.get('property')}`"))
+                elif ttype == "property":
+                    steps.append(S(f"Copies data into `{tgt.get('property')}`"))
+                else:
+                    steps.append(S(f"Adjusts the message (copies {stype} → {ttype})"))
+                continue
+            if t == "payloadFactory":
+                if st["payload"]:
+                    steps.append(S(f"Builds {take_payload()}"))
+                st["payload"] = payload_summary(m)
+                continue
+            if t in ("call", "send", "callout"):
+                flush(headers=False)
+                ep = child(m, "endpoint")
+                p = take_payload()
+                hdrs = st["headers"]
+                st["headers"] = []
+                if t == "send" and ep is None:
+                    steps.append(S("**Sends the response back** to the client"))
+                    continue
+                target = self.human_endpoint(ep) if ep is not None else f"`{m.get('serviceURL') or m.get('endpointKey')}`"
+                verb = "**Forwards** the request to" if t == "send" else "**Calls**"
+                txt = f"{verb} {target}" + (f", sending {p}" if p else "") + (f" (with header {', '.join(hdrs)})" if hdrs else "")
+                steps.append(S(txt))
+                if m.get("receive"):
+                    steps += self.ref("sequence", m.get("receive"), stack)
+                continue
+            flush()
+            if t == "respond":
+                txt = "**Responds** to the client"
+                if st["status"]:
+                    txt += f" with HTTP {st['status']}"
+                    st["status"] = None
+                p = take_payload()
+                steps.append(S(txt + (f": {p}" if p else "")))
+            elif t == "drop":
+                steps.append(S("**Ends** processing (nothing more is sent)"))
+            elif t == "filter":
+                if m.get("xpath"):
+                    cond = human_expr(m.get("xpath")) + self.producer_note(m.get("xpath"))
+                else:
+                    cond = f"{human_expr(m.get('source'))} {human_regex(m.get('regex', ''))}" + self.producer_note(m.get("source"))
+                then, els = child(m, "then"), child(m, "else")
+                if then is None and els is None:
+                    steps.append(S(f"**If** {cond}:", self.narrate(m, stack)))
+                else:
+                    yes = self.branch(then, stack) if then is not None else []
+                    no = self.branch(els, stack) if els is not None else []
+                    yes = [x for x in yes if x["t"] != "_(nothing)_"]
+                    no = [x for x in no if x["t"] != "_(nothing)_"]
+                    if yes and no:
+                        steps.append(S(f"**Checks** whether {cond}", [S("**Yes →**", yes), S("**No →**", no)]))
+                    elif yes:
+                        steps.append(S(f"**If** {cond}:", yes, head=f"If {plain(cond)}"))
+                    elif no:
+                        steps.append(S(f"**Checks** whether {cond}; **if not**:", no, head=f"Checks {plain(cond)}"))
+            elif t == "switch":
+                kids = []
+                for c in children(m):
+                    if local(c.tag) == "case":
+                        kids.append(S(f"**When** {human_regex(c.get('regex', ''))[3:] if human_regex(c.get('regex', '')).startswith('is ') else human_regex(c.get('regex', ''))}:",
+                                      self.narrate(c, stack) or [S("_(nothing)_")]))
+                    elif local(c.tag) == "default" and self.narrate(c, stack):
+                        kids.append(S("**Otherwise:**", self.narrate(c, stack)))
+                steps.append(S(f"**Depending on** {human_expr(m.get('source'))}{self.producer_note(m.get('source'))}:", kids))
+            elif t == "sequence":
+                steps += self.ref("sequence", m.get("key"), stack) if m.get("key") else self.narrate(m, stack)
+            elif t == "call-template":
+                params = ", ".join(f"{p.get('name')}={short(p.get('value') or p.get('expression'), 40)}"
+                                   for p in children(m) if local(p.tag) == "with-param")
+                steps += self.ref("template", m.get("target"), stack, params)
+            elif t in ("iterate", "foreach"):
+                how = "one by one" if (t == "foreach" or m.get("sequential") == "true") else "in parallel"
+                kids = []
+                if t == "foreach":
+                    kids = self.branch(m, stack) if m.get("sequence") else self.narrate(child(m, "sequence"), stack)
+                for tgt in [c for c in children(m) if local(c.tag) == "target"]:
+                    kids += self.target_steps(tgt, stack)
+                steps.append(S(f"**For each** item in {human_expr(m.get('expression'))} ({how}):", kids))
+            elif t == "clone":
+                targets = [c for c in children(m) if local(c.tag) == "target"]
+                branches = [self.target_steps(tg, stack) for tg in targets]
+                bg = m.get("continueParent") == "true"
+                head = "**In the background** (main flow continues):" if bg else "**In parallel:**"
+                if len(branches) == 1:
+                    steps.append(S(head, branches[0]))
+                else:
+                    steps.append(S(head, [S(f"Branch {i}:", b) for i, b in enumerate(branches, 1)]))
+            elif t == "scatter-gather":
+                br = [self.narrate(c, stack) for c in children(m) if local(c.tag) == "sequence"]
+                steps.append(S("**In parallel** (then combines the results):", [S(f"Branch {i}:", b) for i, b in enumerate(br, 1)]))
+            elif t == "aggregate":
+                cc, oc = child(m, "completeCondition"), child(m, "onComplete")
+                to = cc.get("timeout") if cc is not None else None
+                kids = []
+                if oc is not None:
+                    kids = self.ref("sequence", oc.get("sequence"), stack) if oc.get("sequence") else self.narrate(oc, stack)
+                steps.append(S(f"**Waits for all responses**{f' (max {to}s)' if to else ''} and combines them, then:", kids))
+            elif t == "class":
+                props = {p.get("name"): (p.get("value") if p.get("value") is not None else f"expr {p.get('expression')}")
+                         for p in children(m) if local(p.tag) == "property"}
+                steps.append(self.class_step(m.get("name"), props))
+            elif t == "script":
+                if m.get("key"):
+                    steps.append(S(f"Runs script `{m.get('key')}` ({m.get('language')})"))
+                else:
+                    sets = list(dict.fromkeys(re.findall(r"setProperty\(\s*[\"']([^\"']+)", m.text or "")))
+                    steps.append(S(f"Runs inline {m.get('language', '')} script" + (f" that decides " + ", ".join(f"`{x}`" for x in sets) if sets else "")))
+            elif t in ("xslt", "fastXSLT", "xquery"):
+                steps.append(S(f"**Transforms** the message with {t.upper() if t != 'fastXSLT' else 'XSLT'} `{m.get('key')}`"))
+            elif t == "datamapper":
+                cfg = os.path.splitext(os.path.basename(m.get("config") or ""))[0]
+                steps.append(S(f"**Transforms** the data with mapping `{cfg}` ({m.get('inputType')} → {m.get('outputType')})"))
+            elif t == "validate":
+                schemas = ", ".join(f"`{s.get('key')}`" for s in children(m) if local(s.tag) == "schema")
+                fail = child(m, "on-fail")
+                steps.append(S(f"**Validates** the request against schema {schemas}",
+                               [S("If invalid:", self.narrate(fail, stack))] if fail is not None else []))
+            elif t in ("dblookup", "dbreport"):
+                ds = next((d.text for d in m.iter() if local(d.tag) == "dsName"), None) or \
+                    next((d.text for d in m.iter() if local(d.tag) == "url"), "database")
+                sqls = [short(x.text, 100) for x in m.iter() if local(x.tag) == "sql" and x.text]
+                self.note_system(f"Database `{ds}`", "JDBC")
+                verb = "**Reads from** database" if t == "dblookup" else "**Writes to** database"
+                steps.append(S(f"{verb} `{ds}`: " + "; ".join(f"`{q}`" for q in sqls)))
+            elif t == "store":
+                store = m.get("messageStore")
+                p = take_payload() or "the message"
+                txt = f"**Queues** {p} in `{store}` for asynchronous delivery"
+                for proc in self.processors_by_store.get(store, []):
+                    tgt = proc.elem.get("targetEndpoint")
+                    txt += f" (delivered by **{humanize(proc.name)}**" + (f" to **{humanize(tgt)}** service" if tgt else "") + ")"
+                steps.append(S(txt))
+            elif t == "cache":
+                if m.get("collector") == "true":
+                    steps.append(S("**Caches** the response for later requests"))
+                else:
+                    steps.append(S(f"**Returns a cached response** if one exists (kept for {m.get('timeout', '?')}s)"))
+            elif t in ("makefault", "fault"):
+                reason = child(m, "reason")
+                rtxt = (reason.get("value") or human_expr(reason.get("expression"))) if reason is not None else ""
+                steps.append(S(f"**Returns a SOAP fault**" + (f": \"{rtxt}\"" if rtxt else "")))
+            elif t == "throttle":
+                steps.append(S("**Applies rate limiting**",
+                               [S("If rejected:", self.branch(child(m, "onReject"), stack) if child(m, "onReject") is not None
+                                  else self.ref("sequence", m.get("onReject"), stack))] if (m.get("onReject") or child(m, "onReject") is not None) else []))
+            elif t in ("in", "out"):
+                steps += self.narrate(m, stack)
+            elif "." in t:
+                conn, op = t.split(".", 1)
+                cfg = m.get("configKey")
+                details = [f"{local(c.tag)}={short(c.text, 30)}" for c in children(m) if c.text and c.text.strip() and not children(c)][:3]
+                self.note_system(f"{conn} connector", f"connection `{cfg}`" if cfg else "connector")
+                steps.append(S(f"**{conn.capitalize()} connector**: {op}" + (f" ({', '.join(details)})" if details else "")))
+            else:
+                steps.append(S(f"Uses the `{t}` mediator"))
+        flush()
+        if st["payload"]:
+            steps.append(S(f"Builds {st['payload']}"))
+        if st["status"]:
+            steps.append(S(f"Sets the response status to HTTP {st['status']}"))
+        return steps
+
+    def target_steps(self, tgt, stack):
+        out = []
+        if tgt.get("sequence"):
+            out += self.ref("sequence", tgt.get("sequence"), stack)
+        elif child(tgt, "sequence") is not None:
+            out += self.narrate(child(tgt, "sequence"), stack)
+        if tgt.get("endpoint"):
+            out.append(S(f"**Calls** {self.human_endpoint(ET.Element('endpoint', key=tgt.get('endpoint')))}"))
+        elif child(tgt, "endpoint") is not None:
+            out.append(S(f"**Calls** {self.human_endpoint(child(tgt, 'endpoint'))}"))
+        return out
+
+    def flow_part(self, holder, attr, stack):
+        if holder is None:
+            return []
+        if holder.get(attr):
+            return self.ref("sequence", holder.get(attr), stack)
+        return self.narrate(child(holder, attr), stack)
+
+    def error_step(self, holder, attr, stack):
+        if holder is None:
+            return []
+        name = holder.get(attr)
+        if name:
+            return [S(f"**If an error occurs** → {self.ref('sequence', name, stack)[0]['t']}")]
+        inline = child(holder, attr)
+        if inline is not None and children(inline):
+            sub = self.narrate(inline, stack)
+            if len(sub) == 1:
+                return [S(f"**If an error occurs** → {sub[0]['t']}", sub[0]["c"])]
+            return [S("**If an error occurs:**", sub)]
+        return []
+
+
+def render_steps(steps, depth=0):
+    out = []
+    for i, s in enumerate(steps, 1):
+        bullet = f"{i}." if depth == 0 else "-"
+        out.append("   " * depth + f"{bullet} {s['t']}")
+        out += render_steps(s["c"], depth + 1)
+    return out
+
+
+def entry_trigger(art):
+    e = art.elem
+    if art.kind == "api":
+        return "REST API"
+    if art.kind == "proxy":
+        return f"SOAP/HTTP service ({e.get('transports', 'http,https')})"
+    if art.kind == "inboundEndpoint":
+        params = {p.get("name"): (p.text or "").strip() for p in e.iter() if local(p.tag) == "parameter"}
+        where = next((v for k, v in params.items() if re.search(r"FileURI|destination|topics|queue|port", k, re.I)), "")
+        every = params.get("interval")
+        return f"{(e.get('protocol') or 'custom').upper()} listener" + (f" on `{where}`" if where else "") + \
+            (f", every {int(every) // 1000}s" if every and every.isdigit() else "")
+    if art.kind == "task":
+        trig = child(e, "trigger")
+        if trig is None:
+            return "Scheduled task"
+        return "Scheduled " + (cron_text(trig.get("cron")) if trig.get("cron") else f"every {trig.get('interval')}s")
+    if art.kind == "messageProcessor":
+        params = {p.get("name"): (p.text or "").strip() for p in children(e) if local(p.tag) == "parameter"}
+        iv = params.get("interval")
+        return f"Queue consumer on `{e.get('messageStore')}`" + (f", every {int(iv) / 1000:g}s" if iv and iv.isdigit() else "")
+    return art.kind
+
+
+def narrate_entry(n, art):
+    """Return list of (heading, steps) for an entry artifact."""
+    e = art.elem
+    stack = ((art.kind, art.name),)
+    n.current = f"{humanize(art.name)}"
+    out = []
+    if art.kind == "api":
+        for r in [c for c in children(e) if local(c.tag) == "resource"]:
+            path = r.get("uri-template") or r.get("url-mapping") or "/"
+            op = f"{r.get('methods', 'ANY')} {e.get('context', '')}{'' if path == '/' else path}"
+            n.current = op
+            steps = n.flow_part(r, "inSequence", stack)
+            out_steps = n.flow_part(r, "outSequence", stack)
+            if out_steps:
+                steps.append(S("**When the backend responds:**", out_steps))
+            steps += n.error_step(r, "faultSequence", stack)
+            out.append((f"`{op}`", steps))
+    elif art.kind == "proxy":
+        tgt = child(e, "target")
+        steps = n.flow_part(tgt, "inSequence", stack)
+        if tgt is not None and (tgt.get("endpoint") or child(tgt, "endpoint") is not None):
+            ep = ET.Element("endpoint", key=tgt.get("endpoint")) if tgt.get("endpoint") else child(tgt, "endpoint")
+            steps.append(S(f"**Forwards** the request to {n.human_endpoint(ep)}"))
+        out_steps = n.flow_part(tgt, "outSequence", stack)
+        if out_steps:
+            steps.append(S("**When the backend responds:**", out_steps))
+        steps += n.error_step(tgt, "faultSequence", stack)
+        out.append((None, steps))
+    elif art.kind == "inboundEndpoint":
+        params = {p.get("name"): (p.text or "").strip() for p in e.iter() if local(p.tag) == "parameter"}
+        steps = []
+        if params.get("transport.vfs.ContentType"):
+            steps.append(S(f"Picks up `{params['transport.vfs.ContentType']}` files"
+                           + (f" (afterwards: {params.get('transport.vfs.ActionAfterProcess')})" if params.get("transport.vfs.ActionAfterProcess") else "")))
+        art2, body = n.body_of("sequence", e.get("sequence"))
+        steps += n.narrate(body, stack + (("sequence", e.get("sequence")),)) if body is not None else n.ref("sequence", e.get("sequence"), stack)
+        if e.get("onError"):
+            steps.append(S(f"**If an error occurs** → {n.ref('sequence', e.get('onError'), stack)[0]['t']}"))
+        out.append((None, steps))
+    elif art.kind == "task":
+        props = {p.get("name"): p.get("value") for p in e.iter() if local(p.tag) == "property"}
+        seq = props.get("sequenceName")
+        if seq:
+            art2, body = n.body_of("sequence", seq)
+            steps = n.narrate(body, stack + (("sequence", seq),)) if body is not None else n.ref("sequence", seq, stack)
+        elif props.get("proxyName"):
+            steps = [S(f"Sends a message to proxy **{humanize(props['proxyName'])}**")]
+        else:
+            steps = [S(f"Runs Java task `{e.get('class')}`")]
+        out.append((None, steps))
+    elif art.kind == "messageProcessor":
+        params = {p.get("name"): (p.text or "").strip() for p in children(e) if local(p.tag) == "parameter"}
+        steps = []
+        tgt = e.get("targetEndpoint") or params.get("target.endpoint")
+        if tgt:
+            att = params.get("max.delivery.attempts")
+            steps.append(S(f"Takes each message from `{e.get('messageStore')}` and **delivers** it to "
+                           f"{n.human_endpoint(ET.Element('endpoint', key=tgt))}" + (f", retrying up to {att} times" if att else "")))
+        elif params.get("sequence"):
+            steps.append(S(f"Takes each message from `{e.get('messageStore')}` and processes it:", n.ref("sequence", params["sequence"], stack)))
+        if params.get("message.processor.reply.sequence"):
+            steps.append(S("**On success:**", n.ref("sequence", params["message.processor.reply.sequence"], stack)))
+        if params.get("message.processor.fault.sequence"):
+            steps.append(S(f"**On failure** → {n.ref('sequence', params['message.processor.fault.sequence'], stack)[0]['t']}"))
+        out.append((None, steps))
+    return out
+
+
+def build_summary(idx):
+    mediators = collect_mediators(idx)
+    n = Narrator(idx, mediators)
+    refs = build_references(idx)
+    md = ["# Integration Overview (human-readable)\n",
+          f"_Generated from `{idx.root}` by synapse_analyzer.py. Numbered steps describe what happens to a message; "
+          "technical details are in the full report._\n"]
+
+    projects = sorted({getattr(a, "project", idx.root) for a in idx.artifacts})
+    for proj in projects:
+        arts = [a for a in idx.artifacts if getattr(a, "project", None) == proj]
+        kinds = defaultdict(list)
+        for a in arts:
+            kinds[a.kind].append(a)
+        n.systems = defaultdict(lambda: {"addr": set(), "users": set()})
+        md.append(f"## Project: {os.path.basename(proj) or proj}\n")
+
+        # entry points
+        entries = [a for k in ENTRY_KINDS for a in sorted(kinds.get(k, []), key=lambda x: x.name)]
+        sections, glance = [], []
+        for a in entries:
+            for heading, steps in narrate_entry(n, a):
+                title = f"{humanize(a.name)}" + (f" — {heading}" if heading else "")
+                trig = entry_trigger(a)
+                gist = gist_of([s for s in steps if not s["t"].startswith("**If an error")], 220)
+                glance.append(f"| {title.replace('|', '/')} | {trig} | {gist.replace('|', '/')} |")
+                sections.append(f"### {title}\n_Trigger: {trig}_\n")
+                sections += render_steps(steps) or ["_(empty)_"]
+                sections.append("")
+
+        api_ops = sum(len([r for r in children(a.elem) if local(r.tag) == "resource"]) for a in kinds.get("api", []))
+        parts = []
+        for k, label in (("api", "REST API"), ("proxy", "SOAP/HTTP proxy"), ("inboundEndpoint", "listener"),
+                         ("task", "scheduled job"), ("messageProcessor", "queue consumer")):
+            c = len(kinds.get(k, []))
+            if c:
+                parts.append(f"{c} {label}{'s' if c > 1 else ''}" + (f" ({api_ops} operations)" if k == "api" else ""))
+        used_meds = sorted(fq for fq, r in mediators.items() if any(getattr(u[0], "project", None) == proj for u in r["usages"]))
+        md.append("**In short:** this project exposes " + (", ".join(parts) or "no entry points")
+                  + f", built from {len(kinds.get('sequence', []))} sequences, {len(kinds.get('template', []))} templates"
+                  + f" and {len(used_meds)} custom Java mediators.\n")
+        md.append("### At a glance\n")
+        md.append("| Operation | Trigger | What it does |\n|---|---|---|")
+        md += glance
+        md.append("")
+
+        # external systems (filled while narrating)
+        md.append("### External systems it talks to\n")
+        md.append("| System | Address | Used by |\n|---|---|---|")
+        for name, v in sorted(n.systems.items(), key=lambda x: x[0].lower()):
+            md.append(f"| {name} | {', '.join(sorted(v['addr']))} | {', '.join(sorted(v['users']))} |")
+        md.append("")
+
+        md.append("## Flows\n")
+        md += sections
+
+        # shared steps
+        shared = sorted((k, nm) for (k, nm) in n.shared if n.idx.get(k, nm) is not None
+                        and getattr(n.idx.get(k, nm), "project", None) == proj)
+        if shared:
+            md.append("## Shared steps\n_Used from several places; described once here._\n")
+            for kind, name in shared:
+                art, body = n.body_of(kind, name)
+                n.current = humanize(name)
+                params = [p.get("name") for p in children(art.elem) if local(p.tag) == "parameter"] if kind == "template" else []
+                users = sorted({humanize(u.split(":", 1)[1]) for u in refs.get((kind, name), set()) if u != f"{kind}:{name}"})
+                md.append(f"### {humanize(name)}" + (f" ({', '.join(params)})" if params else ""))
+                md.append(f"_{kind} `{name}` — used by: {', '.join(users) or '-'}_\n")
+                steps = n.narrate(body, ((kind, name),))
+                if kind == "sequence" and art.elem.get("onError"):
+                    steps.append(S(f"If anything fails here → **{humanize(art.elem.get('onError'))}**"))
+                md += render_steps(steps) or ["_(empty)_"]
+                md.append("")
+
+        # custom java
+        md.append("## Custom Java mediators\n")
+        proj_meds = [fq for fq, r in mediators.items()
+                     if any(getattr(u[0], "project", None) == proj for u in r["usages"])
+                     or (r.get("file") and os.path.abspath(r["file"]).startswith(proj))]
+        if not proj_meds:
+            md.append("_None._\n")
+        for fq in sorted(proj_meds):
+            r = mediators[fq]
+            where = sorted({humanize(u[0].name) for u in r["usages"]})
+            md.append(f"### {humanize(fq)} (`{fq.split('.')[-1]}`)\n")
+            md.append(f"{r['purpose']}.\n")
+            md.append(f"- **Used in:** {', '.join(where) if where else '⚠ nowhere (unused code)'}")
+            if r.get("config_properties"):
+                md.append(f"- **Settings:** {', '.join(r['config_properties'])}")
+            needs = [f"`{p}`" for p in r.get("reads_properties", []) if p != "TRANSPORT_HEADERS"]
+            needs += [f"HTTP header `{h}`" for h in r.get("headers", [])]
+            if needs:
+                md.append(f"- **Needs:** {', '.join(needs)}")
+            if r.get("messages"):
+                md.append("- **Rules / failure reasons:** " + "; ".join(f"\"{m}\"" for m in r["messages"]))
+            if r.get("stop_conditions"):
+                md.append("- **Stops the flow when:** " + "; ".join(f"`{c}`" for c in r["stop_conditions"]))
+            elif r.get("returns_false"):
+                md.append("- **Can stop the flow** (returns false)")
+            if r["kind"] == "jar":
+                md.append(f"- _No source code; summary based on compiled class in `{os.path.basename(r.get('file', ''))}`._")
+            if r["kind"] == "missing":
+                md.append("- ⚠ _Source and JAR not found in this folder._")
+            md.append("")
+
+        # notes
+        notes = []
+        for (kind, name), users in sorted(refs.items()):
+            if kind in ("sequence", "template", "endpoint") and idx.get(kind, name) is None and not is_dynamic(name):
+                if any(getattr(idx.get(*u.split(":", 1)), "project", None) == proj for u in users if idx.get(*u.split(":", 1))):
+                    notes.append(f"**{humanize(name)}** (`{name}`) is used by {', '.join(humanize(u.split(':', 1)[1]) for u in sorted(users))} but does not exist in this project.")
+        for a in kinds.get("sequence", []):
+            if not refs.get(("sequence", a.name)) and a.name not in ("main", "fault"):
+                notes.append(f"Sequence **{humanize(a.name)}** (`{a.name}`) is never used.")
+        for a in kinds.get("endpoint", []):
+            if not refs.get(("endpoint", a.name)):
+                notes.append(f"Endpoint **{humanize(a.name)}** (`{a.name}`) is never used.")
+        for fq in sorted(proj_meds):
+            if not mediators[fq]["usages"]:
+                notes.append(f"Java mediator **{humanize(fq)}** exists in code but no flow uses it.")
+        md.append("## Things to note\n")
+        md += [f"- {x}" for x in notes] or ["- Nothing unusual found."]
+        md.append("")
+    return "\n".join(md) + "\n"
+
+
 def main():
     ap = argparse.ArgumentParser(description="Offline analyzer for WSO2/Apache Synapse integration projects.")
     ap.add_argument("folder", help="Folder to scan (can contain one or many projects)")
     ap.add_argument("-o", "--output", default="synapse_report.md", help="Markdown report path (default: synapse_report.md)")
     ap.add_argument("--json", help="Also write structured results to this JSON file")
+    ap.add_argument("-s", "--summary", default="synapse_summary.md",
+                    help="Human-readable overview path (default: synapse_summary.md)")
     ap.add_argument("--no-expand", action="store_true", help="Do not inline referenced sequences in flows")
     ap.add_argument("--include-target", action="store_true", help="Also scan 'target' build folders")
     args = ap.parse_args()
@@ -1145,13 +2026,18 @@ def main():
 
     with open(args.output, "w", encoding="utf-8") as fh:
         fh.write(report)
+    with open(args.summary, "w", encoding="utf-8") as fh:
+        fh.write(build_summary(idx))
     if args.json:
         with open(args.json, "w", encoding="utf-8") as fh:
             json.dump(data, fh, indent=2, default=str)
 
     counts = ", ".join(f"{len(v)} {k}" for k, v in sorted(idx.by_kind.items()))
     print(f"Found: {counts or 'nothing'}; {len(data['class_mediators'])} class mediator(s) analysed")
-    print(f"Report written to {os.path.abspath(args.output)}" + (f" and {os.path.abspath(args.json)}" if args.json else ""))
+    print(f"Technical report : {os.path.abspath(args.output)}")
+    print(f"Readable summary : {os.path.abspath(args.summary)}")
+    if args.json:
+        print(f"JSON             : {os.path.abspath(args.json)}")
 
 
 if __name__ == "__main__":
